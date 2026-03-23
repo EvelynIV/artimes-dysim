@@ -18,6 +18,7 @@ DEFAULT_SERVER_ADDR = os.getenv("LOCKON_SERVER_ADDR", "127.0.0.1:50051")
 FRAME_SKIP = 5
 STEP_ACTION = np.zeros(6, dtype=np.float32)
 _STREAM_END = object()
+_KEY_HOLD_TIMEOUT_SEC = 0.18
 
 
 def _tensor_from_array(array: np.ndarray) -> gym_env_pb2.Tensor:
@@ -35,8 +36,7 @@ def _request_iterator(
         yield item
 
 
-def _process_key(key_code: int) -> np.ndarray:
-    ch = chr(key_code & 0xFF)
+def _action_from_key_char(ch: str) -> np.ndarray:
     action = np.zeros(6, dtype=np.float32)
 
     if ch == "q":
@@ -65,6 +65,15 @@ def _process_key(key_code: int) -> np.ndarray:
     return action
 
 
+def _decode_key_char(key_code: int) -> str | None:
+    if key_code == -1:
+        return None
+    key_value = key_code & 0xFF
+    if key_value > 127:
+        return None
+    return chr(key_value).lower()
+
+
 def _draw_crosshair(frame: np.ndarray) -> None:
     height, width = frame.shape[:2]
     cx, cy = width // 2, height // 2
@@ -85,7 +94,7 @@ def _draw_bullseye(frame: np.ndarray, info: dict[str, object]) -> None:
 
 def _draw_overlay(frame: np.ndarray, info: dict[str, object]) -> None:
     lines = [
-        "W/S: slide_x  A/D: slide_y  Q/E: base_yaw",
+        "W/S: slide_x  A/D: slide_y  Q/E: base_yaw  Hold supported",
         "J/L: turret_yaw  I/K: pitch  F: fire  ESC: quit",
     ]
 
@@ -175,6 +184,24 @@ def _decode_frame(
     return decoder.decode(observation, info), decoder
 
 
+def _print_fire_result(info: dict[str, object]) -> None:
+    fire_info = info.get("fire", {})
+    if not isinstance(fire_info, dict) or not fire_info.get("triggered"):
+        return
+
+    if fire_info.get("hit"):
+        print(
+            "[FIRE] 鍛戒腑! "
+            f"r={float(fire_info['radius']):.4f}m "
+            f"theta={float(fire_info['theta_deg']):.1f}deg "
+            f"dy={float(fire_info['dy']):.4f} "
+            f"dz={float(fire_info['dz']):.4f} "
+            f"| {fire_info['zone']}"
+        )
+    else:
+        print(f"[FIRE] {fire_info['reason']}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--server-addr", default=DEFAULT_SERVER_ADDR)
@@ -193,15 +220,22 @@ def main() -> None:
             raise RuntimeError("expected ResetReply")
 
         reset_info = MessageToDict(reset_reply.reset.info, preserving_proto_field_name=True)
-        frame_rgb, decoder = _decode_frame(_extract_observation_tensor(reset_reply.reset.observation), reset_info, decoder)
+        frame_rgb, decoder = _decode_frame(
+            _extract_observation_tensor(reset_reply.reset.observation), reset_info, decoder
+        )
         last_info: dict[str, object] = reset_info
         step_count = 0
+        held_action = STEP_ACTION.copy()
+        held_until = 0.0
 
         cv2.namedWindow("Turret Camera V2", cv2.WINDOW_NORMAL)
 
         try:
             while True:
-                step_result = _send_step(request_queue, responses, STEP_ACTION)
+                if time.monotonic() > held_until:
+                    held_action = STEP_ACTION.copy()
+
+                step_result = _send_step(request_queue, responses, held_action)
                 last_info = step_result["info"]
                 frame_rgb, decoder = _decode_frame(
                     step_result["observation"],
@@ -226,28 +260,27 @@ def main() -> None:
                                 raise RuntimeError("expected CloseReply")
                             break
 
-                        action = _process_key(key)
-                        step_result = _send_step(request_queue, responses, action)
-                        last_info = step_result["info"]
-                        frame_rgb, decoder = _decode_frame(
-                            step_result["observation"],
-                            last_info,
-                            decoder,
-                        )
+                        key_char = _decode_key_char(key)
+                        if key_char is None:
+                            continue
 
-                        fire_info = last_info.get("fire", {})
-                        if isinstance(fire_info, dict) and fire_info.get("triggered"):
-                            if fire_info.get("hit"):
-                                print(
-                                    "[FIRE] 命中! "
-                                    f"r={float(fire_info['radius']):.4f}m "
-                                    f"theta={float(fire_info['theta_deg']):.1f}deg "
-                                    f"dy={float(fire_info['dy']):.4f} "
-                                    f"dz={float(fire_info['dz']):.4f} "
-                                    f"| {fire_info['zone']}"
-                                )
-                            else:
-                                print(f"[FIRE] {fire_info['reason']}")
+                        action = _action_from_key_char(key_char)
+                        if not np.any(action):
+                            continue
+
+                        if key_char == "f":
+                            step_result = _send_step(request_queue, responses, action)
+                            last_info = step_result["info"]
+                            frame_rgb, decoder = _decode_frame(
+                                step_result["observation"],
+                                last_info,
+                                decoder,
+                            )
+                            _print_fire_result(last_info)
+                            continue
+
+                        held_action = action
+                        held_until = time.monotonic() + _KEY_HOLD_TIMEOUT_SEC
 
                 time.sleep(0.01)
         finally:
