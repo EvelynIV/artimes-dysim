@@ -39,10 +39,14 @@ def _process_key(key_code: int) -> np.ndarray:
     ch = chr(key_code & 0xFF)
     action = np.zeros(6, dtype=np.float32)
 
-    if ch == "j":
+    if ch == "q":
         action[2] = 1.0
-    elif ch == "l":
+    elif ch == "e":
         action[2] = -1.0
+    elif ch == "j":
+        action[3] = 1.0
+    elif ch == "l":
+        action[3] = -1.0
     elif ch == "i":
         action[4] = 1.0
     elif ch == "k":
@@ -77,6 +81,50 @@ def _draw_bullseye(frame: np.ndarray, info: dict[str, object]) -> None:
     px = int(float(bullseye_pixel[0]))
     py = int(float(bullseye_pixel[1]))
     cv2.circle(frame, (px, py), 5, (255, 0, 0), -1)
+
+
+def _draw_overlay(frame: np.ndarray, info: dict[str, object]) -> None:
+    lines = [
+        "W/S: slide_x  A/D: slide_y  Q/E: base_yaw",
+        "J/L: turret_yaw  I/K: pitch  F: fire  ESC: quit",
+    ]
+
+    qpos = info.get("qpos")
+    if isinstance(qpos, list) and len(qpos) == 5:
+        lines.append(
+            "qpos "
+            f"x={float(qpos[0]):.3f} y={float(qpos[1]):.3f} "
+            f"base={float(qpos[2]):.3f} turret={float(qpos[3]):.3f} pitch={float(qpos[4]):.3f}"
+        )
+
+    motor_angles = info.get("turret_motor_angles")
+    motor_velocities = info.get("turret_motor_velocities")
+    if isinstance(motor_angles, list) and len(motor_angles) == 2:
+        velocity_text = "n/a"
+        if isinstance(motor_velocities, list) and len(motor_velocities) == 2:
+            velocity_text = (
+                f"vyaw={float(motor_velocities[0]):.3f} "
+                f"vpitch={float(motor_velocities[1]):.3f}"
+            )
+        lines.append(
+            f"motors yaw={float(motor_angles[0]):.3f} pitch={float(motor_angles[1]):.3f} {velocity_text}"
+        )
+
+    aim_error = info.get("aim_error")
+    if aim_error is not None:
+        lines.append(f"aim_error={float(aim_error):.5f}")
+
+    for idx, line in enumerate(lines):
+        cv2.putText(
+            frame,
+            line,
+            (12, 24 + idx * 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
 
 
 def _extract_observation_tensor(observation: gym_env_pb2.TensorValue) -> gym_env_pb2.Tensor:
@@ -166,6 +214,7 @@ def main() -> None:
                     frame = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
                     _draw_bullseye(frame, last_info)
                     _draw_crosshair(frame)
+                    _draw_overlay(frame, last_info)
                     cv2.imshow("Turret Camera V2", frame)
 
                     key = cv2.waitKey(1)
