@@ -1,256 +1,267 @@
 from __future__ import annotations
 
 from concurrent import futures
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import grpc
 import typer
+from omegaconf import OmegaConf
 
 from lockon.protos.gym_env import gym_env_pb2_grpc
 from lockon.protos.gym_v2 import gym_env_pb2_grpc as gym_v2_pb2_grpc
 from lockon.vcodec import ObservationFormat
 
 app = typer.Typer(no_args_is_help=True)
+REPO_ROOT = Path(__file__).resolve().parents[3]
+CONFIG_ROOT = REPO_ROOT / "configs"
+DEFAULT_TURRET_SERVER_CONFIG = CONFIG_ROOT / "turret_server" / "default.yaml"
 
 
-def _parse_dynamixel_ids(value: str) -> tuple[int, int]:
-    parts = [item.strip() for item in value.split(",") if item.strip()]
-    if len(parts) != 2:
-        raise typer.BadParameter("expected exactly two comma-separated motor ids, e.g. 1,2")
+@dataclass(slots=True)
+class ServerConfig:
+    host: str = "0.0.0.0"
+    port: int = 50051
+
+    def __post_init__(self) -> None:
+        if not self.host:
+            raise ValueError("server.host must not be empty")
+        if not (0 < self.port < 65536):
+            raise ValueError(f"server.port must be in 1..65535, got {self.port}")
+
+
+@dataclass(slots=True)
+class CameraConfig:
+    width: int = 640
+    height: int = 480
+    fovy: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.width <= 0:
+            raise ValueError(f"camera.width must be positive, got {self.width}")
+        if self.height <= 0:
+            raise ValueError(f"camera.height must be positive, got {self.height}")
+        if self.fovy <= 0.0:
+            raise ValueError(f"camera.fovy must be positive, got {self.fovy}")
+
+
+@dataclass(slots=True)
+class VideoConfig:
+    observation_format: str = ObservationFormat.RGB.value
+    jpeg_quality: int = 80
+    h264_bitrate_kbps: int = 4000
+    h264_gop: int = 30
+
+    def __post_init__(self) -> None:
+        ObservationFormat.from_value(self.observation_format)
+        if not (1 <= self.jpeg_quality <= 100):
+            raise ValueError(f"video.jpeg_quality must be in 1..100, got {self.jpeg_quality}")
+        if self.h264_bitrate_kbps <= 0:
+            raise ValueError(
+                f"video.h264_bitrate_kbps must be positive, got {self.h264_bitrate_kbps}"
+            )
+        if self.h264_gop <= 0:
+            raise ValueError(f"video.h264_gop must be positive, got {self.h264_gop}")
+
+
+@dataclass(slots=True)
+class ViewerConfig:
+    show_mujoco_viewer: bool = False
+
+
+@dataclass(slots=True)
+class DynamixelAxisConfig:
+    dxl_id: int
+    sign: int = 1
+    zero_tick: float = 2048.0
+    zero_rad: float = 0.0
+    range_rad: float = 3.141592653589793
+
+    def __post_init__(self) -> None:
+        if self.sign not in (-1, 1):
+            raise ValueError(f"axis.sign must be -1 or 1, got {self.sign}")
+        if self.range_rad <= 0.0:
+            raise ValueError(f"axis.range_rad must be positive, got {self.range_rad}")
+
+
+@dataclass(slots=True)
+class DynamixelConfig:
+    enabled: bool = False
+    device_name: str = "COM9"
+    baudrate: int = 57600
+    velocity_source: str = "register"
+    command_mode: str = "incremental"
+    sync_hz: float = 100.0
+    pitch_axis: DynamixelAxisConfig = field(
+        default_factory=lambda: DynamixelAxisConfig(
+            dxl_id=1,
+            sign=1,
+            zero_tick=2048.0,
+            zero_rad=0.0,
+            range_rad=1.5707963267948966,
+        )
+    )
+    yaw_axis: DynamixelAxisConfig = field(
+        default_factory=lambda: DynamixelAxisConfig(
+            dxl_id=2,
+            sign=1,
+            zero_tick=2048.0,
+            zero_rad=0.0,
+            range_rad=3.141592653589793,
+        )
+    )
+
+    def __post_init__(self) -> None:
+        if not self.device_name:
+            raise ValueError("dynamixel.device_name must not be empty")
+        if self.baudrate <= 0:
+            raise ValueError(f"dynamixel.baudrate must be positive, got {self.baudrate}")
+        if self.velocity_source not in {"register", "diff", "fallback"}:
+            raise ValueError(f"unsupported dynamixel.velocity_source: {self.velocity_source}")
+        if self.command_mode not in {"incremental", "absolute"}:
+            raise ValueError(f"unsupported dynamixel.command_mode: {self.command_mode}")
+        if self.sync_hz <= 0.0:
+            raise ValueError(f"dynamixel.sync_hz must be positive, got {self.sync_hz}")
+        if self.pitch_axis.dxl_id == self.yaw_axis.dxl_id:
+            raise ValueError("dynamixel pitch_axis.dxl_id and yaw_axis.dxl_id must be different")
+
+
+@dataclass(slots=True)
+class TurretServerConfig:
+    server: ServerConfig = field(default_factory=ServerConfig)
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    video: VideoConfig = field(default_factory=VideoConfig)
+    viewer: ViewerConfig = field(default_factory=ViewerConfig)
+    dynamixel: DynamixelConfig = field(default_factory=DynamixelConfig)
+
+
+def _resolve_config_path(config_path: Path | str) -> Path:
+    candidate = Path(config_path).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+
+    direct_path = candidate.resolve()
+    if direct_path.exists():
+        return direct_path
+
+    repo_relative_path = (REPO_ROOT / candidate).resolve()
+    if repo_relative_path.exists():
+        return repo_relative_path
+
+    return (CONFIG_ROOT / candidate).resolve()
+
+
+def _load_turret_server_config(config_path: Path | str) -> tuple[TurretServerConfig, Path]:
+    resolved_path = _resolve_config_path(config_path)
+    if not resolved_path.is_file():
+        raise typer.BadParameter(f"config file not found: {resolved_path}")
+
     try:
-        ids = tuple(int(part) for part in parts)
-    except ValueError as exc:
-        raise typer.BadParameter("dynamixel ids must be integers") from exc
-    if ids[0] == ids[1]:
-        raise typer.BadParameter("dynamixel ids must be different")
-    return ids
+        merged = OmegaConf.merge(
+            OmegaConf.structured(TurretServerConfig),
+            OmegaConf.load(resolved_path),
+        )
+        config = OmegaConf.to_object(merged)
+    except Exception as exc:
+        raise typer.BadParameter(f"failed to load config {resolved_path}: {exc}") from exc
+
+    if not isinstance(config, TurretServerConfig):
+        raise typer.BadParameter(f"loaded config has unexpected type: {type(config)!r}")
+
+    return config, resolved_path
+
+
+def _create_hybrid_runtime(config: DynamixelConfig) -> object | None:
+    if not config.enabled:
+        return None
+
+    from lockon.dynamixel.hybrid import (
+        AxisCalibration,
+        HybridTurretRuntime,
+        XL330HybridConfig,
+        XL330TurretBridge,
+    )
+
+    hybrid_runtime = HybridTurretRuntime(
+        XL330TurretBridge(
+            XL330HybridConfig(
+                device_name=config.device_name,
+                baudrate=config.baudrate,
+                yaw_axis=AxisCalibration(
+                    dxl_id=config.yaw_axis.dxl_id,
+                    joint_name="yaw_joint",
+                    sign=config.yaw_axis.sign,
+                    zero_tick=config.yaw_axis.zero_tick,
+                    zero_rad=config.yaw_axis.zero_rad,
+                    joint_range_rad=config.yaw_axis.range_rad,
+                ),
+                pitch_axis=AxisCalibration(
+                    dxl_id=config.pitch_axis.dxl_id,
+                    joint_name="pitch_joint",
+                    sign=config.pitch_axis.sign,
+                    zero_tick=config.pitch_axis.zero_tick,
+                    zero_rad=config.pitch_axis.zero_rad,
+                    joint_range_rad=config.pitch_axis.range_rad,
+                ),
+                velocity_source=config.velocity_source,
+                command_mode=config.command_mode,
+                sync_hz=config.sync_hz,
+            )
+        )
+    )
+    hybrid_runtime.open()
+    return hybrid_runtime
 
 
 @app.command("turret-server")
 def turret_server(
-    host: str = typer.Option(
-        "0.0.0.0",
-        "--host",
-        envvar="LOCKON_TURRET_HOST",
-        help="Host/interface to bind the turret gRPC server to.",
-    ),
-    port: int = typer.Option(
-        50051,
-        "--port",
-        envvar="LOCKON_TURRET_PORT",
-        help="Port to bind the turret gRPC server to.",
-    ),
-    camera_width: int = typer.Option(
-        640,
-        "--camera-width",
-        envvar="LOCKON_TURRET_CAMERA_WIDTH",
-        help="Rendered camera frame width in pixels.",
-    ),
-    camera_height: int = typer.Option(
-        480,
-        "--camera-height",
-        envvar="LOCKON_TURRET_CAMERA_HEIGHT",
-        help="Rendered camera frame height in pixels.",
-    ),
-    camera_fovy: float = typer.Option(
-        60.0,
-        "--camera-fovy",
-        envvar="LOCKON_TURRET_CAMERA_FOVY",
-        help="Rendered camera vertical field of view in degrees.",
-    ),
-    observation_format: ObservationFormat = typer.Option(
-        ObservationFormat.RGB,
-        "--observation-format",
-        envvar="LOCKON_TURRET_OBSERVATION_FORMAT",
-        help="Observation transport format: rgb, jpeg, or h264.",
-    ),
-    jpeg_quality: int = typer.Option(
-        80,
-        "--jpeg-quality",
-        envvar="LOCKON_TURRET_JPEG_QUALITY",
-        help="JPEG quality used when observation format is jpeg.",
-    ),
-    h264_bitrate_kbps: int = typer.Option(
-        4000,
-        "--h264-bitrate-kbps",
-        envvar="LOCKON_TURRET_H264_BITRATE_KBPS",
-        help="Target H.264 bitrate in kbps.",
-    ),
-    h264_gop: int = typer.Option(
-        30,
-        "--h264-gop",
-        envvar="LOCKON_TURRET_H264_GOP",
-        help="H.264 GOP/keyframe interval in frames.",
-    ),
-    show_mujoco_viewer: bool = typer.Option(
-        False,
-        "--show-mujoco-viewer",
-        envvar="LOCKON_TURRET_SHOW_MUJOCO_VIEWER",
-        help="Show a live MuJoCo viewer synced to the turret server state.",
-    ),
-    dynamixel_enabled: bool = typer.Option(
-        False,
-        "--dynamixel-enabled",
-        envvar="LOCKON_DYNAMIXEL_ENABLED",
-        help="Enable hybrid XL330 + MuJoCo mode.",
-    ),
-    dynamixel_device: str = typer.Option(
-        "COM9",
-        "--dynamixel-device",
-        envvar="LOCKON_DYNAMIXEL_DEVICE",
-        help="Serial port for the XL330 controller.",
-    ),
-    dynamixel_baudrate: int = typer.Option(
-        57600,
-        "--dynamixel-baudrate",
-        envvar="LOCKON_DYNAMIXEL_BAUDRATE",
-        help="Serial baudrate for the XL330 controller.",
-    ),
-    dynamixel_ids: str = typer.Option(
-        "1,2",
-        "--dynamixel-ids",
-        envvar="LOCKON_DYNAMIXEL_IDS",
-        help="Comma-separated pitch,yaw motor ids.",
-    ),
-    dynamixel_command_mode: str = typer.Option(
-        "incremental",
-        "--dynamixel-command-mode",
-        envvar="LOCKON_DYNAMIXEL_COMMAND_MODE",
-        help="Hybrid command mode: incremental or absolute.",
-    ),
-    dynamixel_velocity_source: str = typer.Option(
-        "register",
-        "--dynamixel-velocity-source",
-        envvar="LOCKON_DYNAMIXEL_VELOCITY_SOURCE",
-        help="Hybrid velocity source: register, diff, or fallback.",
-    ),
-    yaw_sign: int = typer.Option(
-        1,
-        "--yaw-sign",
-        envvar="LOCKON_DYNAMIXEL_YAW_SIGN",
-        help="Yaw axis direction sign, either 1 or -1.",
-    ),
-    pitch_sign: int = typer.Option(
-        1,
-        "--pitch-sign",
-        envvar="LOCKON_DYNAMIXEL_PITCH_SIGN",
-        help="Pitch axis direction sign, either 1 or -1.",
-    ),
-    yaw_zero_tick: float = typer.Option(
-        2048.0,
-        "--yaw-zero-tick",
-        envvar="LOCKON_DYNAMIXEL_YAW_ZERO_TICK",
-        help="Yaw zero tick used for radian conversion.",
-    ),
-    pitch_zero_tick: float = typer.Option(
-        2048.0,
-        "--pitch-zero-tick",
-        envvar="LOCKON_DYNAMIXEL_PITCH_ZERO_TICK",
-        help="Pitch zero tick used for radian conversion.",
-    ),
-    yaw_zero_rad: float = typer.Option(
-        0.0,
-        "--yaw-zero-rad",
-        envvar="LOCKON_DYNAMIXEL_YAW_ZERO_RAD",
-        help="Yaw zero angle in radians.",
-    ),
-    pitch_zero_rad: float = typer.Option(
-        0.0,
-        "--pitch-zero-rad",
-        envvar="LOCKON_DYNAMIXEL_PITCH_ZERO_RAD",
-        help="Pitch zero angle in radians.",
-    ),
-    yaw_range_rad: float = typer.Option(
-        3.141592653589793,
-        "--yaw-range-rad",
-        envvar="LOCKON_DYNAMIXEL_YAW_RANGE_RAD",
-        help="Yaw command range magnitude in radians.",
-    ),
-    pitch_range_rad: float = typer.Option(
-        1.5707963267948966,
-        "--pitch-range-rad",
-        envvar="LOCKON_DYNAMIXEL_PITCH_RANGE_RAD",
-        help="Pitch command range magnitude in radians.",
-    ),
-    sync_hz: float = typer.Option(
-        100.0,
-        "--sync-hz",
-        envvar="LOCKON_DYNAMIXEL_SYNC_HZ",
-        help="Nominal hybrid sync rate used by the bridge.",
+    config_path: Path = typer.Option(
+        DEFAULT_TURRET_SERVER_CONFIG,
+        "--config",
+        "-c",
+        dir_okay=False,
+        help="Path to the turret server YAML config. Relative paths resolve from repo-root configs/.",
     ),
 ) -> None:
-    hybrid_runtime = None
-    if dynamixel_enabled:
-        from lockon.dynamixel.hybrid import (
-            AxisCalibration,
-            HybridTurretRuntime,
-            XL330HybridConfig,
-            XL330TurretBridge,
-        )
-
-        pitch_id, yaw_id = _parse_dynamixel_ids(dynamixel_ids)
-        hybrid_runtime = HybridTurretRuntime(
-            XL330TurretBridge(
-                XL330HybridConfig(
-                    device_name=dynamixel_device,
-                    baudrate=dynamixel_baudrate,
-                    yaw_axis=AxisCalibration(
-                        dxl_id=yaw_id,
-                        joint_name="yaw_joint",
-                        sign=yaw_sign,
-                        zero_tick=yaw_zero_tick,
-                        zero_rad=yaw_zero_rad,
-                        joint_range_rad=yaw_range_rad,
-                    ),
-                    pitch_axis=AxisCalibration(
-                        dxl_id=pitch_id,
-                        joint_name="pitch_joint",
-                        sign=pitch_sign,
-                        zero_tick=pitch_zero_tick,
-                        zero_rad=pitch_zero_rad,
-                        joint_range_rad=pitch_range_rad,
-                    ),
-                    velocity_source=dynamixel_velocity_source,
-                    command_mode=dynamixel_command_mode,
-                    sync_hz=sync_hz,
-                )
-            )
-        )
-        hybrid_runtime.open()
+    config, resolved_config_path = _load_turret_server_config(config_path)
+    observation_format = ObservationFormat.from_value(config.video.observation_format)
+    hybrid_runtime = _create_hybrid_runtime(config.dynamixel)
 
     from lockon.servicers.turret import create_servicer as create_v1_servicer
     from lockon.servicers.turret_v2 import create_servicer as create_v2_servicer
 
     servicer = create_v1_servicer(
-        camera_width=camera_width,
-        camera_height=camera_height,
-        camera_fovy_deg=camera_fovy,
+        camera_width=config.camera.width,
+        camera_height=config.camera.height,
+        camera_fovy_deg=config.camera.fovy,
         observation_format=observation_format.value,
-        jpeg_quality=jpeg_quality,
-        h264_bitrate_kbps=h264_bitrate_kbps,
-        h264_gop=h264_gop,
+        jpeg_quality=config.video.jpeg_quality,
+        h264_bitrate_kbps=config.video.h264_bitrate_kbps,
+        h264_gop=config.video.h264_gop,
         hybrid_runtime=hybrid_runtime,
     )
     servicer_v2 = create_v2_servicer(
-        camera_width=camera_width,
-        camera_height=camera_height,
-        camera_fovy_deg=camera_fovy,
+        camera_width=config.camera.width,
+        camera_height=config.camera.height,
+        camera_fovy_deg=config.camera.fovy,
         observation_format=observation_format.value,
-        jpeg_quality=jpeg_quality,
-        h264_bitrate_kbps=h264_bitrate_kbps,
-        h264_gop=h264_gop,
+        jpeg_quality=config.video.jpeg_quality,
+        h264_bitrate_kbps=config.video.h264_bitrate_kbps,
+        h264_gop=config.video.h264_gop,
         hybrid_runtime=hybrid_runtime,
     )
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     gym_env_pb2_grpc.add_ArmEnvServicer_to_server(servicer, server)
     gym_v2_pb2_grpc.add_GymEnvServicer_to_server(servicer_v2, server)
-    server.add_insecure_port(f"{host}:{port}")
+    server.add_insecure_port(f"{config.server.host}:{config.server.port}")
     server.start()
     typer.echo(
-        f"Turret gRPC server listening on {host}:{port} with GymEnv v1 and GymEnv v2 "
-        f"({observation_format.value}, {camera_width}x{camera_height}, fovy={camera_fovy})"
+        f"Turret gRPC server listening on {config.server.host}:{config.server.port} with GymEnv v1 and GymEnv v2 "
+        f"({observation_format.value}, {config.camera.width}x{config.camera.height}, "
+        f"fovy={config.camera.fovy}, config={resolved_config_path})"
     )
     try:
-        if not show_mujoco_viewer:
+        if not config.viewer.show_mujoco_viewer:
             server.wait_for_termination()
             return
 
