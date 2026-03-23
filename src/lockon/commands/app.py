@@ -109,7 +109,7 @@ def turret_server(
         "1,2",
         "--dynamixel-ids",
         envvar="LOCKON_DYNAMIXEL_IDS",
-        help="Comma-separated yaw,pitch motor ids.",
+        help="Comma-separated pitch,yaw motor ids.",
     ),
     dynamixel_command_mode: str = typer.Option(
         "incremental",
@@ -187,7 +187,7 @@ def turret_server(
             XL330TurretBridge,
         )
 
-        yaw_id, pitch_id = _parse_dynamixel_ids(dynamixel_ids)
+        pitch_id, yaw_id = _parse_dynamixel_ids(dynamixel_ids)
         hybrid_runtime = HybridTurretRuntime(
             XL330TurretBridge(
                 XL330HybridConfig(

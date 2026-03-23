@@ -320,7 +320,7 @@ def main() -> None:
     parser.add_argument("--plane-threshold", type=float, default=0.015)
     parser.add_argument("--max-steps", type=int, default=3000)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--move-scale", type=float, default=0.35)
+    parser.add_argument("--move-scale", type=float, default=0.05)
     parser.add_argument("--move-deadband", type=float, default=0.08)
     parser.add_argument("--move-hold-steps", type=int, default=40)
     parser.add_argument("--move-slew-rate", type=float, default=0.04)

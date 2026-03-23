@@ -11,6 +11,11 @@ import grpc
 import numpy as np
 from google.protobuf.json_format import MessageToDict
 
+import dotenv
+
+dotenv.load_dotenv()
+
+
 from lockon.aim.contorllers import PidAimConfig, PidAimController
 from lockon.protos.gym_v2 import gym_env_pb2, gym_env_pb2_grpc
 from lockon.vcodec import create_observation_decoder

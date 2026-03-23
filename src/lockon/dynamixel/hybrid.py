@@ -52,8 +52,8 @@ class AxisCalibration:
 class XL330HybridConfig:
     device_name: str = "COM9"
     baudrate: int = 57600
-    yaw_axis: AxisCalibration = AxisCalibration(dxl_id=1, joint_name="yaw_joint")
-    pitch_axis: AxisCalibration = AxisCalibration(dxl_id=2, joint_name="pitch_joint")
+    yaw_axis: AxisCalibration = AxisCalibration(dxl_id=2, joint_name="yaw_joint")
+    pitch_axis: AxisCalibration = AxisCalibration(dxl_id=1, joint_name="pitch_joint")
     velocity_source: str = "register"
     command_mode: str = "incremental"
     sync_hz: float = 100.0
