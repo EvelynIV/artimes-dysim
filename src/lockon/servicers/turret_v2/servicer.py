@@ -9,6 +9,7 @@ import grpc
 import numpy as np
 from google.protobuf.json_format import MessageToDict
 
+from lockon.dynamixel.hybrid import HybridTurretRuntime
 from lockon.envs.turret import TurretEnv, TurretEnvConfig
 from lockon.protos.gym_v2 import gym_env_pb2, gym_env_pb2_grpc
 from lockon.protos.gym_v2.validation import validate_reset, validate_step
@@ -83,6 +84,7 @@ class TurretGymV2Servicer(gym_env_pb2_grpc.GymEnvServicer):
         camera_width: int = 640,
         camera_height: int = 480,
         camera_fovy_deg: float | None = None,
+        hybrid_runtime: HybridTurretRuntime | None = None,
     ) -> None:
         self.codec_config = ObservationCodecConfig(
             observation_format=ObservationFormat.from_value(observation_format),
@@ -99,6 +101,7 @@ class TurretGymV2Servicer(gym_env_pb2_grpc.GymEnvServicer):
             camera_fovy_deg=self.camera_fovy_deg,
             render_mode="rgb_array",
         )
+        self.hybrid_runtime = hybrid_runtime
         self._sessions_lock = RLock()
         self._sessions: dict[int, _SessionState] = {}
         self._next_session_id = 0
@@ -189,7 +192,16 @@ class TurretGymV2Servicer(gym_env_pb2_grpc.GymEnvServicer):
         context: grpc.ServicerContext,
     ) -> Iterator[gym_env_pb2.EnvReply]:
         session = self._create_session()
+        controls_hardware = False
         try:
+            if self.hybrid_runtime is not None:
+                controls_hardware = self.hybrid_runtime.acquire_session(session.session_id)
+                if not controls_hardware:
+                    context.abort(
+                        grpc.StatusCode.RESOURCE_EXHAUSTED,
+                        "hybrid mode allows only one active session",
+                    )
+
             for request in request_iterator:
                 cmd = request.WhichOneof("cmd")
                 if cmd is None:
@@ -203,6 +215,11 @@ class TurretGymV2Servicer(gym_env_pb2_grpc.GymEnvServicer):
 
                     seed_values = list(request.reset.seed)
                     env_count = max(len(seed_values), len(request.reset.options), 1)
+                    if self.hybrid_runtime is not None and env_count != 1:
+                        context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            "hybrid mode does not support batched environments",
+                        )
                     if env_count > 1 and self.codec_config.observation_format is not ObservationFormat.RGB:
                         context.abort(
                             grpc.StatusCode.INVALID_ARGUMENT,
@@ -225,6 +242,13 @@ class TurretGymV2Servicer(gym_env_pb2_grpc.GymEnvServicer):
                         infos: list[dict[str, object]] = []
                         for env, seed, options_payload in zip(session.envs, seeds, options, strict=True):
                             _, info = env.reset(seed=seed, options=options_payload)
+                            if self.hybrid_runtime is not None:
+                                angles_rad, velocities_rad_s = self.hybrid_runtime.reset_to_current_state()
+                                env.apply_external_turret_state(angles_rad, velocities_rad_s)
+                                import mujoco
+
+                                mujoco.mj_forward(env.model, env.data)
+                                info = env.get_state_info()
                             infos.append(info)
                         session.encoder.reset()
                         observation, frame_info = self._encode_observation(session)
@@ -279,9 +303,20 @@ class TurretGymV2Servicer(gym_env_pb2_grpc.GymEnvServicer):
                         fire_infos: list[dict[str, object]] = []
 
                         for env, env_action in zip(session.envs, action_batch, strict=True):
-                            reward, terminated, truncated, info = env.step_control(
-                                env_action[:5].astype(np.float32, copy=False)
-                            )
+                            if self.hybrid_runtime is None:
+                                reward, terminated, truncated, info = env.step_control(
+                                    env_action[:5].astype(np.float32, copy=False)
+                                )
+                            else:
+                                angles_rad, velocities_rad_s = self.hybrid_runtime.command_and_read(
+                                    env_action[3:5].astype(np.float64, copy=False),
+                                    step_scale_rad=env.TARGET_STEP_SCALE[env.turret_motor_qpos_indices],
+                                )
+                                reward, terminated, truncated, info = env.step_hybrid_control(
+                                    env_action[:5].astype(np.float32, copy=False),
+                                    angles_rad,
+                                    velocities_rad_s,
+                                )
                             rewards.append(reward)
                             terminated_flags.append(terminated)
                             truncated_flags.append(truncated)
@@ -321,6 +356,8 @@ class TurretGymV2Servicer(gym_env_pb2_grpc.GymEnvServicer):
                     yield gym_env_pb2.EnvReply(close=gym_env_pb2.CloseReply())
                     break
         finally:
+            if controls_hardware and self.hybrid_runtime is not None:
+                self.hybrid_runtime.release_session(session.session_id)
             self._release_session(session)
             session.close()
 
@@ -343,6 +380,7 @@ def create_servicer(
     jpeg_quality: int = 80,
     h264_bitrate_kbps: int = 4000,
     h264_gop: int = 30,
+    hybrid_runtime: HybridTurretRuntime | None = None,
 ) -> TurretGymV2Servicer:
     return TurretGymV2Servicer(
         camera_width=camera_width,
@@ -352,6 +390,7 @@ def create_servicer(
         jpeg_quality=jpeg_quality,
         h264_bitrate_kbps=h264_bitrate_kbps,
         h264_gop=h264_gop,
+        hybrid_runtime=hybrid_runtime,
     )
 
 
@@ -367,6 +406,7 @@ def serve(
     h264_bitrate_kbps: int = 4000,
     h264_gop: int = 30,
     servicer: TurretGymV2Servicer | None = None,
+    hybrid_runtime: HybridTurretRuntime | None = None,
 ) -> grpc.Server:
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     turret_servicer = servicer or create_servicer(
@@ -377,6 +417,7 @@ def serve(
         jpeg_quality=jpeg_quality,
         h264_bitrate_kbps=h264_bitrate_kbps,
         h264_gop=h264_gop,
+        hybrid_runtime=hybrid_runtime,
     )
     gym_env_pb2_grpc.add_GymEnvServicer_to_server(
         turret_servicer,

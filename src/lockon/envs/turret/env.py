@@ -131,6 +131,7 @@ class TurretEnv(gym.Env[np.ndarray, np.ndarray]):
             ],
             dtype=np.int32,
         )
+        self.simulated_control_indices = np.asarray([0, 1, 2], dtype=np.int32)
 
         if camera_fovy_deg is not None:
             self.model.cam_fovy[self.cam_id] = float(camera_fovy_deg)
@@ -192,14 +193,41 @@ class TurretEnv(gym.Env[np.ndarray, np.ndarray]):
             raise ValueError(f"expected action shape {(self.qpos_size,)}, got {action.shape}")
         return np.clip(action, self.action_space.low, self.action_space.high)
 
-    def _apply_pd_control(self) -> None:
+    def _apply_pd_control(self, controlled_indices: np.ndarray | None = None) -> None:
         qpos = self.data.qpos[: self.qpos_size]
         qvel = self.data.qvel[: self.qvel_size]
 
         kp = np.array([20.0, 20.0, 6.0, 8.0, 8.0], dtype=np.float64)
         kd = np.array([5.0, 5.0, 1.2, 1.5, 1.5], dtype=np.float64)
-        ctrl = kp * (self.targets - qpos) - kd * qvel
+        ctrl = np.zeros(self.qpos_size, dtype=np.float64)
+        if controlled_indices is None:
+            controlled_indices = np.arange(self.qpos_size, dtype=np.int32)
+        ctrl[controlled_indices] = (
+            kp[controlled_indices] * (self.targets[controlled_indices] - qpos[controlled_indices])
+            - kd[controlled_indices] * qvel[controlled_indices]
+        )
         self.data.ctrl[: self.qpos_size] = np.clip(ctrl, -1.0, 1.0)
+
+    def apply_external_turret_state(
+        self,
+        angles_rad: np.ndarray,
+        velocities_rad_s: np.ndarray,
+    ) -> None:
+        angles = np.asarray(angles_rad, dtype=np.float64)
+        velocities = np.asarray(velocities_rad_s, dtype=np.float64)
+        if angles.shape != (2,):
+            raise ValueError(f"expected angles_rad shape (2,), got {angles.shape}")
+        if velocities.shape != (2,):
+            raise ValueError(f"expected velocities_rad_s shape (2,), got {velocities.shape}")
+
+        clipped_angles = np.clip(
+            angles,
+            self._position_low[self.turret_motor_qpos_indices],
+            self._position_high[self.turret_motor_qpos_indices],
+        )
+        self.data.qpos[self.turret_motor_qpos_indices] = clipped_angles
+        self.data.qvel[self.turret_motor_qvel_indices] = velocities
+        self.targets[self.turret_motor_qpos_indices] = clipped_angles
 
     def _aim_error(self) -> float:
         tip_pos = self.data.site_xpos[self.tip_site_id]
@@ -279,6 +307,32 @@ class TurretEnv(gym.Env[np.ndarray, np.ndarray]):
         self._clamp_targets()
         self._apply_pd_control()
         mujoco.mj_step(self.model, self.data)
+        self.elapsed_steps += 1
+
+        info = self.get_state_info()
+        reward = -info["aim_error"] if np.isfinite(info["aim_error"]) else -10.0
+        terminated = bool(self.terminate_on_hit and info["aim_error"] <= self.success_tolerance)
+        truncated = bool(self.max_episode_steps > 0 and self.elapsed_steps >= self.max_episode_steps)
+        return reward, terminated, truncated, info
+
+    def step_hybrid_control(
+        self,
+        action: np.ndarray,
+        turret_angles_rad: np.ndarray,
+        turret_velocities_rad_s: np.ndarray,
+    ) -> tuple[float, bool, bool, dict[str, Any]]:
+        clipped_action = self._normalize_action(action)
+        self.targets[self.simulated_control_indices] = (
+            self.targets[self.simulated_control_indices]
+            + clipped_action[self.simulated_control_indices].astype(np.float64)
+            * self.TARGET_STEP_SCALE[self.simulated_control_indices]
+        )
+        self.targets[self.turret_motor_qpos_indices] = np.asarray(turret_angles_rad, dtype=np.float64)
+        self._clamp_targets()
+        self._apply_pd_control(controlled_indices=self.simulated_control_indices)
+        mujoco.mj_step(self.model, self.data)
+        self.apply_external_turret_state(turret_angles_rad, turret_velocities_rad_s)
+        mujoco.mj_forward(self.model, self.data)
         self.elapsed_steps += 1
 
         info = self.get_state_info()
